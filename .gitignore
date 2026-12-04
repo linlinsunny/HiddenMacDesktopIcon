@@ -1,5 +1,5 @@
 .build/
-.hiddenME.app/
+hiddenME.app/
 .DS_Store
 *.xcuserstate
 DerivedData/
