@@ -1,19 +1,54 @@
 import Cocoa
+import Carbon
 
 class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - UI
 
     var statusItem: NSStatusItem?
-    var eventMonitor: Any?
 
-    // MARK: - 双击检测状态
+    // MARK: - 快捷键设置
 
-    private var lastClickTime: TimeInterval = 0
-    private var lastClickLocation: CGPoint = .zero
+    private enum HotKeyPreset: String, CaseIterable {
+        case optionCommandD = "optionCommandD"
+        case controlOptionCommandH = "controlOptionCommandH"
+        case disabled = "disabled"
 
-    private let doubleClickInterval: TimeInterval = 0.5   // 秒
-    private let doubleClickDistance: CGFloat = 12.0       // 像素
+        var title: String {
+            switch self {
+            case .optionCommandD: return "⌥⌘D"
+            case .controlOptionCommandH: return "⌃⌥⌘H"
+            case .disabled: return "已禁用"
+            }
+        }
+
+        var keyCode: UInt32 {
+            switch self {
+            case .optionCommandD: return 0x02  // D
+            case .controlOptionCommandH: return 0x04  // H
+            case .disabled: return 0
+            }
+        }
+
+        var modifiers: UInt32 {
+            switch self {
+            case .optionCommandD:
+                return 0x40000 | 0x100000   // option + command
+            case .controlOptionCommandH:
+                return 0x20000 | 0x40000 | 0x100000  // control + option + command
+            case .disabled:
+                return 0
+            }
+        }
+    }
+
+    private let defaultsKey = "com.hiddenme.hotKeyPreset"
+    private var currentPreset: HotKeyPreset = .optionCommandD
+
+    // MARK: - Carbon 热键句柄
+
+    private var hotKeyRef: EventHotKeyRef?
+    private var eventHandlerRef: EventHandlerRef?
 
     // MARK: - 桌面状态
 
@@ -22,14 +57,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // 禁止在 Dock 显示图标，仅菜单栏
         NSApplication.shared.setActivationPolicy(.accessory)
 
+        loadHotKeySettings()
         setupStatusItem()
-        setupGlobalEventMonitor()
+        registerGlobalHotKey()
 
-        // 读取当前 Finder 桌面状态
         isDesktopHidden = DesktopManager.isDesktopHidden()
+        updateMenuTitle()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        unregisterGlobalHotKey()
     }
 
     // MARK: - Setup
@@ -44,47 +83,119 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
+        rebuildMenu()
+    }
+
+    private func rebuildMenu() {
         let menu = NSMenu()
+
+        // 切换桌面
         menu.addItem(NSMenuItem(
             title: isDesktopHidden ? "显示桌面图标" : "隐藏桌面图标",
             action: #selector(toggleDesktop),
             keyEquivalent: ""
         ))
+
+        // 快捷键子菜单
+        let hotKeyMenu = NSMenu()
+        hotKeyMenu.title = "快捷键"
+
+        for preset in HotKeyPreset.allCases {
+            let item = NSMenuItem(
+                title: preset.title,
+                action: #selector(selectHotKey(_:)),
+                keyEquivalent: ""
+            )
+            item.tag = preset.rawValue.hashValue
+            item.representedObject = preset.rawValue
+            if preset == currentPreset {
+                item.state = .on
+            }
+            hotKeyMenu.addItem(item)
+        }
+
+        let hotKeyTitleItem = NSMenuItem(title: "快捷键", action: nil, keyEquivalent: "")
+        menu.addItem(hotKeyTitleItem)
+        menu.setSubmenu(hotKeyMenu, for: hotKeyTitleItem)
+
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "关于", action: #selector(showAbout), keyEquivalent: ""))
+
+        // 关于
+        menu.addItem(NSMenuItem(
+            title: "关于",
+            action: #selector(showAbout),
+            keyEquivalent: ""
+        ))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "退出 HiddenME", action: #selector(quit), keyEquivalent: "q"))
 
         statusItem?.menu = menu
     }
 
-    private func setupGlobalEventMonitor() {
-        // 监听全局左键按下，用于检测桌面双击
-        eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            self?.handleGlobalMouseDown(event)
+    // MARK: - 热键注册（Carbon 全局热键）
+
+    private func loadHotKeySettings() {
+        if let raw = UserDefaults.standard.string(forKey: defaultsKey),
+           let preset = HotKeyPreset(rawValue: raw) {
+            currentPreset = preset
         }
     }
 
-    // MARK: - Event Handling
+    private func saveHotKeySettings() {
+        UserDefaults.standard.set(currentPreset.rawValue, forKey: defaultsKey)
+    }
 
-    private func handleGlobalMouseDown(_ event: NSEvent) {
-        let now = CACurrentMediaTime()
-        let location = event.locationInWindow
+    private func registerGlobalHotKey() {
+        unregisterGlobalHotKey()
 
-        let timeInterval = now - lastClickTime
-        let dx = location.x - lastClickLocation.x
-        let dy = location.y - lastClickLocation.y
-        let distance = hypot(dx, dy)
-
-        if timeInterval < doubleClickInterval && distance < doubleClickDistance {
-            // 检测到双击
-            DispatchQueue.main.async {
-                self.toggleDesktop()
-            }
+        guard currentPreset != .disabled else {
+            updateMenuTitle()
+            return
         }
 
-        lastClickTime = now
-        lastClickLocation = location
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            currentPreset.keyCode,
+            currentPreset.modifiers,
+            EventHotKeyID(signature: 0x484D452D, id: 1),  // 'HME-'
+            GetMainEventLoop(),
+            0,
+            &ref
+        )
+
+        if status == noErr {
+            hotKeyRef = ref
+
+            var eventType = EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: OSType(kEventHotKeyPressed)
+            )
+            InstallEventHandler(
+                GetMainEventLoop(),
+                { (_, event, userData) -> OSStatus in
+                    let delegate = NSApplication.shared.delegate as? AppDelegate
+                    delegate?.toggleDesktop()
+                    return noErr
+                },
+                1,
+                &eventType,
+                nil,
+                &eventHandlerRef
+            )
+        }
+
+        updateMenuTitle()
+    }
+
+    private func unregisterGlobalHotKey() {
+        if let ref = eventHandlerRef {
+            RemoveEventHandler(ref)
+            eventHandlerRef = nil
+        }
+        if let ref = hotKeyRef {
+            UnregisterEventHotKey(ref)
+            hotKeyRef = nil
+        }
     }
 
     // MARK: - Actions
@@ -95,10 +206,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         updateMenuTitle()
     }
 
+    @objc private func selectHotKey(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let preset = HotKeyPreset(rawValue: raw) else { return }
+
+        currentPreset = preset
+        saveHotKeySettings()
+        registerGlobalHotKey()
+        rebuildMenu()
+    }
+
     @objc private func showAbout() {
         let alert = NSAlert()
         alert.messageText = "HiddenME"
-        alert.informativeText = "双击桌面空白处，隐藏/显示桌面所有图标。\n\n需要辅助功能权限才能监听全局鼠标事件。"
+        alert.informativeText = "使用设置的快捷键，隐藏/显示桌面所有图标。\n\n需要辅助功能权限才能监听全局按键。"
         alert.addButton(withTitle: "访问官网")
         alert.addButton(withTitle: "好")
 
@@ -111,6 +232,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quit() {
+        unregisterGlobalHotKey()
         NSApplication.shared.terminate(nil)
     }
 
