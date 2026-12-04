@@ -1,11 +1,15 @@
 import Cocoa
-import Carbon
 
+@main
 class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - UI
 
     var statusItem: NSStatusItem?
+
+    // MARK: - 全局事件监听
+
+    var eventMonitor: Any?
 
     // MARK: - 快捷键设置
 
@@ -22,7 +26,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        var keyCode: UInt32 {
+        var keyCode: UInt16 {
             switch self {
             case .optionCommandD: return 0x02  // D
             case .controlOptionCommandH: return 0x04  // H
@@ -30,25 +34,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        var modifiers: UInt32 {
+        var modifierFlags: NSEvent.ModifierFlags {
             switch self {
             case .optionCommandD:
-                return 0x40000 | 0x100000   // option + command
+                return [.option, .command]
             case .controlOptionCommandH:
-                return 0x20000 | 0x40000 | 0x100000  // control + option + command
+                return [.control, .option, .command]
             case .disabled:
-                return 0
+                return []
             }
         }
     }
 
     private let defaultsKey = "com.hiddenme.hotKeyPreset"
     private var currentPreset: HotKeyPreset = .optionCommandD
-
-    // MARK: - Carbon 热键句柄
-
-    private var hotKeyRef: EventHotKeyRef?
-    private var eventHandlerRef: EventHandlerRef?
 
     // MARK: - 桌面状态
 
@@ -61,14 +60,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         loadHotKeySettings()
         setupStatusItem()
-        registerGlobalHotKey()
+        startGlobalEventMonitor()
 
         isDesktopHidden = DesktopManager.isDesktopHidden()
         updateMenuTitle()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        unregisterGlobalHotKey()
+        stopGlobalEventMonitor()
     }
 
     // MARK: - Setup
@@ -132,7 +131,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem?.menu = menu
     }
 
-    // MARK: - 热键注册（Carbon 全局热键）
+    // MARK: - 全局按键监听（NSEvent，替代 Carbon，更稳定）
 
     private func loadHotKeySettings() {
         if let raw = UserDefaults.standard.string(forKey: defaultsKey),
@@ -145,56 +144,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.set(currentPreset.rawValue, forKey: defaultsKey)
     }
 
-    private func registerGlobalHotKey() {
-        unregisterGlobalHotKey()
+    private func startGlobalEventMonitor() {
+        stopGlobalEventMonitor()
 
         guard currentPreset != .disabled else {
             updateMenuTitle()
             return
         }
 
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(
-            currentPreset.keyCode,
-            currentPreset.modifiers,
-            EventHotKeyID(signature: 0x484D452D, id: 1),  // 'HME-'
-            GetMainEventLoop(),
-            0,
-            &ref
-        )
-
-        if status == noErr {
-            hotKeyRef = ref
-
-            var eventType = EventTypeSpec(
-                eventClass: OSType(kEventClassKeyboard),
-                eventKind: OSType(kEventHotKeyPressed)
-            )
-            InstallEventHandler(
-                GetMainEventLoop(),
-                { (_, event, userData) -> OSStatus in
-                    let delegate = NSApplication.shared.delegate as? AppDelegate
-                    delegate?.toggleDesktop()
-                    return noErr
-                },
-                1,
-                &eventType,
-                nil,
-                &eventHandlerRef
-            )
+        // 监听全局按键按下，需要辅助功能权限
+        eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.handleGlobalKeyDown(event)
         }
-
-        updateMenuTitle()
     }
 
-    private func unregisterGlobalHotKey() {
-        if let ref = eventHandlerRef {
-            RemoveEventHandler(ref)
-            eventHandlerRef = nil
+    private func stopGlobalEventMonitor() {
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
         }
-        if let ref = hotKeyRef {
-            UnregisterEventHotKey(ref)
-            hotKeyRef = nil
+    }
+
+    private func handleGlobalKeyDown(_ event: NSEvent) {
+        guard currentPreset != .disabled else { return }
+
+        // 匹配预设的按键和修饰键
+        let match = event.keyCode == currentPreset.keyCode
+            && event.modifierFlags.contains(currentPreset.modifierFlags)
+
+        if match {
+            DispatchQueue.main.async {
+                self.toggleDesktop()
+            }
         }
     }
 
@@ -212,7 +193,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         currentPreset = preset
         saveHotKeySettings()
-        registerGlobalHotKey()
+        startGlobalEventMonitor()
         rebuildMenu()
     }
 
@@ -232,7 +213,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quit() {
-        unregisterGlobalHotKey()
+        stopGlobalEventMonitor()
         NSApplication.shared.terminate(nil)
     }
 

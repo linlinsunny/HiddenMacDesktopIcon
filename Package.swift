@@ -11,8 +11,7 @@ let package = Package(
         .executableTarget(
             name: "hiddenME",
             path: "Sources/hiddenME",
-            exclude: ["Info.plist"],
-            linkerSettings: [.linkedFramework("Carbon")]
+            exclude: ["Info.plist"]
         )
     ]
 )
